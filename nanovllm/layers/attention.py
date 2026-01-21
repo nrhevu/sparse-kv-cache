@@ -54,23 +54,27 @@ class Attention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
+        self.layer_id = 0
         self.k_cache = self.v_cache = torch.tensor([])
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
+        block_table = None
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
+        if context.block_tables is not None:
+            block_table = context.block_tables[layer_id]
         if context.is_prefill:
-            if context.block_tables is not None:    # prefix cache
+            if block_table is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
-                                       softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+                                       softmax_scale=self.scale, causal=True, block_table=block_table)
         else:    # decode
             o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
+                                        cache_seqlens=context.context_lens, block_table=block_table, 
                                         softmax_scale=self.scale, causal=True)
         return o
 
@@ -107,6 +111,7 @@ class TorchAttention(nn.Module):
         self.head_dim = head_dim
         self.scale = scale
         self.num_kv_heads = num_kv_heads
+        self.layer_id = 0
         self.k_cache = self.v_cache = torch.tensor([])
 
     def _repeat_kv(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -150,7 +155,7 @@ class TorchAttention(nn.Module):
         attn = torch.softmax(scores, dim=-1)
         return torch.einsum("qhk,khd->qhd", attn, v)
 
-    def _prefill(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, context):
+    def _prefill(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, context, layer_id: int):
         outputs = []
         cu_q, cu_k = context.cu_seqlens_q, context.cu_seqlens_k
         if context.block_tables is None:
@@ -161,7 +166,7 @@ class TorchAttention(nn.Module):
                     continue
                 outputs.append(self._causal_attention(q[qs:qe], k[ks:ke], v[ks:ke]))
         else:
-            block_tables = context.block_tables
+            block_tables = context.block_tables[layer_id]
             for i in range(block_tables.size(0)):
                 qs, qe = int(cu_q[i].item()), int(cu_q[i + 1].item())
                 if qe == qs:
@@ -174,21 +179,21 @@ class TorchAttention(nn.Module):
             return q.new_zeros((0, self.num_heads, self.head_dim))
         return torch.cat(outputs, dim=0)
 
-    def _decode(self, q: torch.Tensor, context):
+    def _decode(self, q: torch.Tensor, context, layer_id: int):
         outputs = []
-        block_tables = context.block_tables
+        block_tables = context.block_tables[layer_id] if context.block_tables is not None else None
         for i in range(q.size(0)):
             total_len = int(context.context_lens[i].item()) if context.context_lens is not None else 0
-            gathered_k = self._gather_from_cache(self.k_cache, block_tables[i], total_len)
-            gathered_v = self._gather_from_cache(self.v_cache, block_tables[i], total_len)
+            gathered_k = self._gather_from_cache(self.k_cache, block_tables[i], total_len) if block_tables is not None else self.k_cache[:0]
+            gathered_v = self._gather_from_cache(self.v_cache, block_tables[i], total_len) if block_tables is not None else self.v_cache[:0]
             outputs.append(self._causal_attention(q[i:i + 1], gathered_k, gathered_v).squeeze(0))
         return torch.stack(outputs, dim=0) if outputs else q.new_zeros((0, self.num_heads, self.head_dim))
 
-    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
+    def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, layer_id: int):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
-            return self._prefill(q, k, v, context)
-        return self._decode(q, context)
+            return self._prefill(q, k, v, context, layer_id)
+        return self._decode(q, context, layer_id)

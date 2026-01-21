@@ -31,6 +31,12 @@ class ModelRunner:
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
         self.sampler = Sampler()
+        self.cache_modules = []
+        for module in self.model.modules():
+            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
+                module.layer_id = len(self.cache_modules)
+                self.cache_modules.append(module)
+        self.n_layers = len(self.cache_modules)
         self.warmup_model()
         self.allocate_kv_cache()
         if not self.enforce_eager:
@@ -106,21 +112,27 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.torch_dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+        block_bytes = 2 * self.block_size * num_kv_heads * head_dim * hf_config.torch_dtype.itemsize
+        total_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        assert total_blocks > 0
+        assert self.n_layers > 0
+        blocks_per_layer = total_blocks // self.n_layers
+        assert blocks_per_layer > 0
+        total_cache_blocks = blocks_per_layer * self.n_layers
+        config.num_kvcache_blocks = blocks_per_layer
+        self.kv_cache = torch.empty(2, total_cache_blocks, self.block_size, num_kv_heads, head_dim)
+        for layer_id, module in enumerate(self.cache_modules):
+            start = layer_id * blocks_per_layer
+            end = start + blocks_per_layer
+            module.k_cache = self.kv_cache[0, start:end]
+            module.v_cache = self.kv_cache[1, start:end]
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
-        block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
-        block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        base_block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
+        base_block_tables = torch.tensor(base_block_tables, dtype=torch.int32, pin_memory=True)
+        block_tables = base_block_tables.unsqueeze(0).expand(self.n_layers, -1, -1).contiguous()
+        block_tables = block_tables.cuda(non_blocking=True)
         return block_tables
 
     def prepare_prefill(self, seqs: list[Sequence]):

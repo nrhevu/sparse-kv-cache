@@ -48,13 +48,15 @@ class ParallelLMHead(VocabParallelEmbedding):
         self,
         num_embeddings: int,
         embedding_dim: int,
+        num_hidden_layers: int,
         bias: bool = False,
     ):
         assert not bias
         super().__init__(num_embeddings, embedding_dim)
+        self.num_hidden_layers = num_hidden_layers
 
     def forward(self, x: torch.Tensor):
-        context = get_context()
+        context = get_context(self.num_hidden_layers - 1)
         if context.is_prefill:
             last_indices = context.cu_seqlens_q[1:] - 1
             x = x[last_indices].contiguous()

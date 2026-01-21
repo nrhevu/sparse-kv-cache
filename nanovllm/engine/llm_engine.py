@@ -18,6 +18,7 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self.num_hidden_layers = config.hf_config.num_hidden_layers
         self.ps = []
         self.events = []
         ctx = mp.get_context("spawn")
@@ -42,7 +43,7 @@ class LLMEngine:
     def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
-        seq = Sequence(prompt, sampling_params)
+        seq = Sequence(prompt, sampling_params, self.num_hidden_layers)
         self.scheduler.add(seq)
 
     def step(self):
